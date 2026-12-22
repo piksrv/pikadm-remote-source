@@ -1,0 +1,291 @@
+From 27917214ae71a2c8d84e146a487379c3ec3f9e40 Mon Sep 17 00:00:00 2001
+From: PIKSRV <support@piksrv.ru>
+Date: Sat, 1 Aug 2026 20:45:10 +0300
+Subject: [PATCH 1/2] Add experimental secure TCP handshake for authenticated
+ clients
+
+---
+ src/rendezvous_server.rs | 122 ++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 114 insertions(+), 8 deletions(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index dff45eb..6dd96b9 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -16,7 +16,7 @@ use hbb_common::{
+         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
+         *,
+     },
+-    tcp::{listen_any, FramedStream},
++    tcp::{listen_any, Encrypt, FramedStream},
+     timeout,
+     tokio::{
+         self,
+@@ -31,7 +31,7 @@ use hbb_common::{
+     AddrMangle, ResultType,
+ };
+ use ipnetwork::Ipv4Network;
+-use sodiumoxide::crypto::sign;
++use sodiumoxide::crypto::{box_, sign};
+ use std::{
+     collections::HashMap,
+     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+@@ -51,7 +51,7 @@ const REG_TIMEOUT: i64 = 30_000;
+ type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
+ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
+ enum Sink {
+-    TcpStream(TcpStreamSink),
++    TcpStream(TcpStreamSink, Option<Encrypt>),
+     Ws(WsSink),
+ }
+ type Sender = mpsc::UnboundedSender<Data>;
+@@ -823,7 +823,12 @@ impl RendezvousServer {
+         if let Some(sink) = sink.as_mut() {
+             if let Ok(bytes) = msg.write_to_bytes() {
+                 match sink {
+-                    Sink::TcpStream(s) => {
++                    Sink::TcpStream(s, encrypt) => {
++                        let bytes = if let Some(encrypt) = encrypt.as_mut() {
++                            encrypt.enc(&bytes)
++                        } else {
++                            bytes
++                        };
+                         allow_err!(s.send(Bytes::from(bytes)).await);
+                     }
+                     Sink::Ws(ws) => {
+@@ -1177,10 +1182,111 @@ impl RendezvousServer {
+                 }
+             }
+         } else {
+-            let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
+-            sink = Some(Sink::TcpStream(a));
+-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
++            let (mut a, mut b) =
++                Framed::new(stream, BytesCodec::new()).split();
++
++            // Обычный клиент сразу отправляет RendezvousMessage.
++            // Авторизованный клиент сначала ждёт KeyExchange.
++            let mut first_packet = match timeout(300, b.next()).await {
++                Ok(Some(Ok(bytes))) => Some(bytes),
++                _ => None,
++            };
++
++            let mut read_encrypt: Option<Encrypt> = None;
++            let mut write_encrypt: Option<Encrypt> = None;
++
++            if first_packet.is_none() {
++                if let Some(server_sk) = self.inner.sk.as_ref() {
++                    let (our_pk, our_sk) = box_::gen_keypair();
++
++                    let mut hello = RendezvousMessage::new();
++                    hello.set_key_exchange(KeyExchange {
++                        keys: vec![
++                            sign::sign(&our_pk.0, server_sk).into()
++                        ],
++                        ..Default::default()
++                    });
++
++                    a.send(Bytes::from(hello.write_to_bytes()?)).await?;
++
++                    log::debug!(
++                        "Secure TCP KeyExchange sent to {:?}",
++                        addr
++                    );
++
++                    if let Ok(Some(Ok(bytes))) =
++                        timeout(30_000, b.next()).await
++                    {
++                        let mut handshake_complete = false;
++
++                        if let Ok(message) =
++                            RendezvousMessage::parse_from_bytes(&bytes)
++                        {
++                            if let Some(
++                                rendezvous_message::Union::KeyExchange(exchange)
++                            ) = message.union
++                            {
++                                if exchange.keys.len() == 2 {
++                                    let key = Encrypt::decode(
++                                        &exchange.keys[1],
++                                        &exchange.keys[0],
++                                        &our_sk,
++                                    )?;
++
++                                    read_encrypt =
++                                        Some(Encrypt::new(key.clone()));
++                                    write_encrypt =
++                                        Some(Encrypt::new(key));
++
++                                    handshake_complete = true;
++
++                                    log::info!(
++                                        "Secure TCP established with {:?}",
++                                        addr
++                                    );
++                                } else {
++                                    log::warn!(
++                                        "Invalid Secure TCP KeyExchange from {:?}: {} keys",
++                                        addr,
++                                        exchange.keys.len()
++                                    );
++                                }
++                            }
++                        }
++
++                        if !handshake_complete {
++                            first_packet = Some(bytes);
++                        }
++                    }
++                }
++            }
++
++            sink = Some(Sink::TcpStream(a, write_encrypt));
++
++            if let Some(mut bytes) = first_packet {
++                if let Some(encrypt) = read_encrypt.as_mut() {
++                    encrypt.dec(&mut bytes)?;
++                }
++
++                if !self
++                    .handle_tcp(&bytes, &mut sink, addr, key, ws)
++                    .await
++                {
++                    return Ok(());
++                }
++            }
++
++            while let Ok(Some(Ok(mut bytes))) =
++                timeout(30_000, b.next()).await
++            {
++                if let Some(encrypt) = read_encrypt.as_mut() {
++                    encrypt.dec(&mut bytes)?;
++                }
++
++                if !self
++                    .handle_tcp(&bytes, &mut sink, addr, key, ws)
++                    .await
++                {
+                     break;
+                 }
+             }
+-- 
+2.47.3
+
+
+From d65d949e6fbfd4171d0759668b5414965cf74554 Mon Sep 17 00:00:00 2001
+From: PIKSRV <support@piksrv.ru>
+Date: Sun, 2 Aug 2026 17:41:23 +0300
+Subject: [PATCH 2/2] Add custom ID change support
+
+---
+ src/database.rs          |  9 +++++++
+ src/peer.rs              | 51 ++++++++++++++++++++++++++++++++++++++++
+ src/rendezvous_server.rs |  9 +++++--
+ 3 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/src/database.rs b/src/database.rs
+index fa1b6ed..0bdeaba 100644
+--- a/src/database.rs
++++ b/src/database.rs
+@@ -124,6 +124,15 @@ impl Database {
+         Ok(guid)
+     }
+ 
++    pub async fn change_id(&self, old_id: &str, new_id: &str) -> ResultType<bool> {
++        let result = sqlx::query("update peer set id = ? where id = ?")
++            .bind(new_id)
++            .bind(old_id)
++            .execute(self.pool.get().await?.deref_mut())
++            .await?;
++        Ok(result.rows_affected() == 1)
++    }
++
+     pub async fn update_pk(
+         &self,
+         guid: &Vec<u8>,
+diff --git a/src/peer.rs b/src/peer.rs
+index 4ca87cf..097ea6d 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -132,6 +132,57 @@ impl PeerMap {
+         register_pk_response::Result::OK
+     }
+ 
++    pub(crate) async fn change_id(
++        &self,
++        old_id: &str,
++        new_id: &str,
++        uuid: &[u8],
++    ) -> register_pk_response::Result {
++        use register_pk_response::Result::{
++            ID_EXISTS, INVALID_ID_FORMAT, OK, SERVER_ERROR, UUID_MISMATCH,
++        };
++
++        if old_id.is_empty() || !hbb_common::is_valid_custom_id(new_id) {
++            return INVALID_ID_FORMAT;
++        }
++
++        if old_id == new_id {
++            return OK;
++        }
++
++        if self.get(new_id).await.is_some() {
++            return ID_EXISTS;
++        }
++
++        let Some(peer) = self.get(old_id).await else {
++            return UUID_MISMATCH;
++        };
++
++        {
++            let peer_read = peer.read().await;
++            if peer_read.uuid.as_ref() != uuid {
++                log::warn!("Custom ID UUID mismatch: {} -> {}", old_id, new_id);
++                return UUID_MISMATCH;
++            }
++        }
++
++        match self.db.change_id(old_id, new_id).await {
++            Ok(true) => {
++                let mut map = self.map.write().await;
++                map.remove(old_id);
++                map.insert(new_id.to_owned(), peer);
++                log::info!("Custom ID changed: {} -> {}", old_id, new_id);
++                OK
++            }
++            Ok(false) => UUID_MISMATCH,
++            Err(err) => {
++                log::error!("Custom ID database error: {}", err);
++                SERVER_ERROR
++            }
++        }
++    }
++
++    #[inline]
+     #[inline]
+     pub(crate) async fn get(&self, id: &str) -> Option<LockPeer> {
+         let p = self.map.read().await.get(id).cloned();
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 6dd96b9..3186149 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -545,8 +545,13 @@ impl RendezvousServer {
+                     msg_out.set_test_nat_response(res);
+                     Self::send_to_sink(sink, msg_out).await;
+                 }
+-                Some(rendezvous_message::Union::RegisterPk(_)) => {
+-                    let res = register_pk_response::Result::NOT_SUPPORT;
++                Some(rendezvous_message::Union::RegisterPk(rk)) => {
++                    let res = if !rk.old_id.is_empty() && rk.pk.is_empty() && !rk.uuid.is_empty() {
++                        self.pm.change_id(&rk.old_id, &rk.id, &rk.uuid).await
++                    } else {
++                        register_pk_response::Result::NOT_SUPPORT
++                    };
++
+                     let mut msg_out = RendezvousMessage::new();
+                     msg_out.set_register_pk_response(RegisterPkResponse {
+                         result: res.into(),
+-- 
+2.47.3
+

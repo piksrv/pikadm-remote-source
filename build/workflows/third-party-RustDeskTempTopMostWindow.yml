@@ -30,6 +30,9 @@ on:
 env:
   project_path: WindowInjection/WindowInjection.vcxproj
 
+permissions:
+  contents: read
+
 jobs:
   build-RustDeskTempTopMostWindow:
     runs-on: ${{ inputs.target }}
@@ -39,7 +42,7 @@ jobs:
       build_output_dir: RustDeskTempTopMostWindow/WindowInjection/${{ inputs.platform }}/${{ inputs.configuration }}
     steps:
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
 
       - name: Download the source code
         run: |
@@ -52,7 +55,7 @@ jobs:
           msbuild ${{ env.project_path }} -p:Configuration=${{ inputs.configuration }} -p:Platform=${{ inputs.platform }} /p:TargetVersion=${{ inputs.target_version }}
 
       - name: Archive build artifacts
-        uses: actions/upload-artifact@master
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.upload-artifact }}
         with:
             name: topmostwindow-artifacts

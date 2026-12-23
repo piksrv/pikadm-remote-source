@@ -33,11 +33,12 @@ env:
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
   VERSION: "${{ inputs.version }}"
   NDK_VERSION: "r27c"
-  #signing keys env variable checks
-  ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
-  MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
+  # PIKADM (security audit 23.12.2026, H1): no signing secret at workflow level. macOS signing is off: there is
+  # no Apple certificate in this repository. To enable it, sign in a job of its own like sign-android/sign-windows.
   UPLOAD_ARTIFACT: 'true'
-  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}"
+
+permissions:
+  contents: read
 
 jobs:
   generate-bridge:
@@ -77,6 +78,8 @@ jobs:
           pip install requests pyzipper
       - name: Download, Decrypt, and Mask
         shell: python
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
           import requests
           import pyzipper
@@ -89,7 +92,7 @@ jobs:
           
           try:
             with pyzipper.AESZipFile(io.BytesIO(r.content)) as zf:
-              zf.setpassword('${{ secrets.ZIP_PASSWORD }}'.encode())
+              zf.setpassword(os.environ['ZIP_PASSWORD'].encode())
               with zf.open('secrets.json') as f:
                 secrets = json.load(f)
           except Exception as e:
@@ -115,7 +118,7 @@ jobs:
 
       - name: Finalize and Cleanup zip/json
         if: always() # Run even if previous steps fail
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -123,14 +126,14 @@ jobs:
           data: '{"uuid": "${{ env.uuid }}"}'
 
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v6
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6.4.1
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -139,7 +142,7 @@ jobs:
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
             repository: rustdesk/rustdesk
             ref: refs/tags/${{ env.VERSION }}
@@ -147,7 +150,7 @@ jobs:
   
       - name: Checkout source code
         if: ${{ env.VERSION == 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
             repository: rustdesk/rustdesk
             submodules: recursive
@@ -155,7 +158,7 @@ jobs:
       # PIKADM: this repository is private, so raw.githubusercontent.com would answer 404 without a token.
       # Take our patches from a sparse checkout of the repository itself, next to the RustDesk sources.
       - name: Checkout PIKADM patches
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: pikadm-builder-src
           sparse-checkout: .github/patches
@@ -259,7 +262,7 @@ jobs:
           rm ./flutter/temp_dependency.txt
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -287,11 +290,34 @@ jobs:
           sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
           nasm --version
 
+      # PIKADM: our own step instead of subosito/flutter-action, which calls actions/cache by tag inside and so
+      # cannot run once the repository requires actions pinned by SHA. The archive is checked against the
+      # sha256 of Flutter's own release manifest.
       - name: Install flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+        shell: bash
+        env:
+          FLUTTER_WANT: ${{ env.FLUTTER_VERSION }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; *) arch=x64 ;; esac
+          export FLUTTER_ARCH="$arch"
+          dest="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/flutter/stable-${FLUTTER_WANT}-${arch}"
+          if [ ! -x "$dest/bin/flutter" ]; then
+            read -r url sha < <(curl -fsSL --retry 3 https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json |
+              python3 -c 'import json, os, sys; m = json.load(sys.stdin); v = os.environ["FLUTTER_WANT"]; r = [x for x in m["releases"] if x["channel"] == "stable" and x["version"] == v and x.get("dart_sdk_arch", "x64") == os.environ["FLUTTER_ARCH"]]; r or sys.exit("flutter " + v + " is not in the release manifest"); print(m["base_url"] + "/" + r[0]["archive"], r[0]["sha256"])')
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/flutter.zip" "$url"
+            echo "$sha  $RUNNER_TEMP/flutter.zip" | shasum -a 256 -c -
+            rm -rf "$dest.tmp" && mkdir -p "$dest.tmp"
+            unzip -q "$RUNNER_TEMP/flutter.zip" -d "$dest.tmp"
+            rm -rf "$dest" && mv "$dest.tmp/flutter" "$dest" && rm -rf "$dest.tmp" "$RUNNER_TEMP/flutter.zip"
+          fi
+          git config --global --add safe.directory "$dest"
+          echo "FLUTTER_ROOT=$dest" >> "$GITHUB_ENV"
+          echo "PUB_CACHE=$HOME/.pub-cache" >> "$GITHUB_ENV"
+          echo "$dest/bin" >> "$GITHUB_PATH"
+          echo "$dest/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$dest/bin/flutter" --version
 
       - name: Patch flutter
         continue-on-error: true
@@ -308,13 +334,13 @@ jobs:
           grep -n '_setFramesEnabledState(false);' ../packages/flutter/lib/src/scheduler/binding.dart
         
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (branch, 2026-12-23)
         with:
             toolchain: ${{ env.MAC_RUST_VERSION }}
             targets: ${{ matrix.job.target }}
             components: "rustfmt"
   
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ matrix.job.os }}
 
@@ -508,7 +534,7 @@ jobs:
           sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -516,13 +542,13 @@ jobs:
           data: '{"uuid": "${{ env.uuid }}", "status": "20% complete"}'
 
       - name: Restore bridge files
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact
           path: ./
 
       - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
@@ -544,7 +570,7 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -572,23 +598,13 @@ jobs:
       #     cp -rf ../target/release/service ./build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
           customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
           data: '{"uuid": "${{ env.uuid }}", "status": "50% complete, this step takes about 5 minutes, be patient."}'
       
-      - name: Install rcodesign tool
-        if: env.MACOS_P12_BASE64 != null
-        shell: bash
-        run: |
-          pushd /tmp
-          wget https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.22.0/apple-codesign-0.22.0-macos-universal.tar.gz
-          tar -zxvf apple-codesign-0.22.0-macos-universal.tar.gz
-          mv apple-codesign-0.22.0-macos-universal/rcodesign /usr/local/bin
-          popd
-
       - name: Install build runtime
         run: |
           brew install llvm create-dmg nasm cmake gcc wget ninja
@@ -600,7 +616,7 @@ jobs:
           fi
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -649,70 +665,12 @@ jobs:
             "${{ env.logolink_url }}/get_png?filename=${{ env.logolink_file }}&uuid=${{ env.logolink_uuid }}"
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
           customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
           data: '{"uuid": "${{ env.uuid }}", "status": "85% complete"}'
-
-      - name: Sign macOS app bundle
-        if: env.MACOS_P12_BASE64 != ''
-        run: |
-            cd flutter/build/macos/Build/Products/Release
-            # Debug info
-            echo "Current directory contents:"
-            ls -la
-            
-            # Rename RustDesk.app to the custom app name first
-            if [ -d "RustDesk.app" ]; then
-              # First rename the app if it's still called RustDesk.app
-              mv "RustDesk.app" "${{ env.appname }}.app"
-              echo "Renamed RustDesk.app to ${{ env.appname }}.app"
-            fi
-            
-            echo "App bundle contents after rename:"
-            ls -la "${{ env.appname }}.app" || echo "App not found"
-            ls -la "${{ env.appname }}.app/Contents" || echo "Contents not found"
-            
-            # Decode the certificate
-            echo "${{ secrets.MACOS_P12_BASE64 }}" | base64 --decode > certificate.p12
-            
-            # Sign the app bundle and its contents
-            if [ -d "${{ env.appname }}.app/Contents/MacOS" ]; then
-              echo "Signing main executable..."
-              MAIN_EXECUTABLE="${{ env.appname }}.app/Contents/MacOS/${{ env.appname }}"
-              if [ -f "$MAIN_EXECUTABLE" ]; then
-                rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                  --code-signature-flags runtime "$MAIN_EXECUTABLE"
-              else
-                echo "Main executable not found at expected path: $MAIN_EXECUTABLE"
-                # Try to find the actual executable
-                echo "Available executables in MacOS directory:"
-                ls -la "${{ env.appname }}.app/Contents/MacOS/"
-                ACTUAL_EXECUTABLE=$(ls "${{ env.appname }}.app/Contents/MacOS/" | head -n 1)
-                if [ -n "$ACTUAL_EXECUTABLE" ]; then
-                  echo "Found executable: $ACTUAL_EXECUTABLE"
-                  rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                    --code-signature-flags runtime "${{ env.appname }}.app/Contents/MacOS/$ACTUAL_EXECUTABLE"
-                fi
-              fi
-              
-              echo "Signing frameworks..."
-              find "${{ env.appname }}.app/Contents/Frameworks" -type f -not -name ".*" -exec \
-                rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                --code-signature-flags runtime {} \;
-              
-              echo "Signing main bundle..."
-              rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                --code-signature-flags runtime "${{ env.appname }}.app"
-            else
-              echo "Error: Invalid app bundle structure"
-              exit 1
-            fi
-            
-            # Clean up
-            rm certificate.p12 
 
       - name: Create DMG
         run: |
@@ -784,7 +742,7 @@ jobs:
             "${{ env.apiServer }}/api/save_custom_client"
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -793,7 +751,7 @@ jobs:
 
       - name: failed
         if: failure()
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -802,7 +760,7 @@ jobs:
 
       - name: failed
         if: cancelled()
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'

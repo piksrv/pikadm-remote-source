@@ -1,0 +1,143 @@
+# This yaml shares the build bridge steps with ci and nightly.
+name: Build flutter-rust-bridge
+# 2023-11-23 18:00:00+00:00
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Rustdesk Version'
+        required: true
+        default: '1.3.1'
+        type: string
+
+env:
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_VERSION: "3.22.3"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  RUST_VERSION: "1.75" # https://github.com/rustdesk/rustdesk/discussions/7503
+
+permissions:
+  contents: read
+
+jobs:
+  generate_bridge:
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              target: x86_64-unknown-linux-gnu,
+              os: ubuntu-24.04,
+              extra-build-args: "",
+            }
+    steps:
+      - name: Checkout source code
+        if: ${{ inputs.version != 'master' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: rustdesk/rustdesk
+          ref: refs/tags/${{ inputs.version }}
+          submodules: recursive
+        
+      - name: Checkout source code
+        if: ${{ inputs.version == 'master' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: rustdesk/rustdesk
+          submodules: recursive
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get install ca-certificates -y
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            git \
+            g++ \
+            libclang-dev \
+            libgtk-3-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            pkg-config \
+            wget
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (branch, 2026-12-23)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: bridge-${{ matrix.job.os }}
+
+      - name: Cache Bridge
+        id: cache-bridge
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
+        with:
+          path: /tmp/flutter_rust_bridge
+          key: vcpkg-${{ matrix.job.arch }}
+
+      # PIKADM: our own step instead of subosito/flutter-action, which calls actions/cache by tag inside and so
+      # cannot run once the repository requires actions pinned by SHA. The archive is checked against the
+      # sha256 of Flutter's own release manifest.
+      - name: Install flutter
+        shell: bash
+        env:
+          FLUTTER_WANT: ${{ env.FLUTTER_VERSION }}
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/flutter/stable-${FLUTTER_WANT}-x64"
+          if [ ! -x "$dest/bin/flutter" ]; then
+            read -r url sha < <(curl -fsSL --retry 3 https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json |
+              python3 -c 'import json, os, sys; m = json.load(sys.stdin); v = os.environ["FLUTTER_WANT"]; r = [x for x in m["releases"] if x["channel"] == "stable" and x["version"] == v and x.get("dart_sdk_arch", "x64") == "x64"]; r or sys.exit("flutter " + v + " is not in the release manifest"); print(m["base_url"] + "/" + r[0]["archive"], r[0]["sha256"])')
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/flutter.tar.xz" "$url"
+            echo "$sha  $RUNNER_TEMP/flutter.tar.xz" | sha256sum -c -
+            rm -rf "$dest.tmp" && mkdir -p "$dest.tmp"
+            tar -xJf "$RUNNER_TEMP/flutter.tar.xz" -C "$dest.tmp" --strip-components=1
+            rm -rf "$dest" && mv "$dest.tmp" "$dest" && rm -f "$RUNNER_TEMP/flutter.tar.xz"
+          fi
+          git config --global --add safe.directory "$dest"
+          echo "FLUTTER_ROOT=$dest" >> "$GITHUB_ENV"
+          echo "PUB_CACHE=$HOME/.pub-cache" >> "$GITHUB_ENV"
+          echo "$dest/bin" >> "$GITHUB_PATH"
+          echo "$dest/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$dest/bin/flutter" --version
+
+      - name: Install flutter rust bridge deps
+        shell: bash
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          # RustDesk 1.5.x ships the pubspec.lock entries Flutter 3.22.3 resolves after that downgrade
+          # (its own bridge.yml applies it the same way); older tags do not have the file.
+          if [ -f .github/patches/flutter_3.22_bridge_pubspec.lock.diff ] && [ "${{ env.FLUTTER_VERSION }}" = "3.22.3" ]; then
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          fi
+          pushd flutter && flutter pub get && popd
+
+      - name: Run flutter rust bridge
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-artifact
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h

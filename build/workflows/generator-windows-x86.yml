@@ -37,17 +37,21 @@ env:
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
   VERSION: "${{ inputs.version }}"
   NDK_VERSION: "r27c"
-  #signing keys env variable checks
-  ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
-  MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
+  # PIKADM (security audit 23.12.2026, H1): no signing secret at workflow or job level any more. The
+  # code-signing certificate is used only by sign-windows.yml (no third-party actions): build -> sign the
+  # payload -> pack the exe -> sign it -> publish.
   UPLOAD_ARTIFACT: 'true'
-  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}"
   STATUS_URL: "${{ fromJson(inputs.zip_url).url }}/updategh"
+
+permissions:
+  contents: read
 
 jobs:
   build-for-windows-sciter:
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
     runs-on: ${{ matrix.job.os }}
+    permissions:
+      contents: read
     # Temporarily disable this action due to additional test is needed.
     # if: false
     strategy:
@@ -69,6 +73,8 @@ jobs:
           pip install requests pyzipper
       - name: Download, Decrypt, and Mask
         shell: python
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
           import requests
           import pyzipper
@@ -81,7 +87,7 @@ jobs:
           
           try:
               with pyzipper.AESZipFile(io.BytesIO(r.content)) as zf:
-                  zf.setpassword('${{ secrets.ZIP_PASSWORD }}'.encode())
+                  zf.setpassword(os.environ['ZIP_PASSWORD'].encode())
                   with zf.open('secrets.json') as f:
                       secrets = json.load(f)
           except Exception as e:
@@ -96,7 +102,7 @@ jobs:
           print("Secrets loaded into environment.")
 
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v6
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6.4.1
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
@@ -113,7 +119,7 @@ jobs:
           echo "STATUS_URL=${{ env.apiServer }}/api/updategh" >> $env:GITHUB_ENV
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -123,7 +129,7 @@ jobs:
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: rustdesk/rustdesk
           ref: refs/tags/${{ env.VERSION }}
@@ -131,7 +137,7 @@ jobs:
 
       - name: Checkout source code
         if: ${{ env.VERSION == 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: rustdesk/rustdesk
           submodules: recursive
@@ -139,7 +145,7 @@ jobs:
       # PIKADM: this repository is private, so raw.githubusercontent.com would answer 404 without a token.
       # Take our patches from a sparse checkout of the repository itself, next to the RustDesk sources.
       - name: Checkout PIKADM patches
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: pikadm-builder-src
           sparse-checkout: .github/patches
@@ -244,12 +250,12 @@ jobs:
           git apply allowCustom.diff
 
       - name: Install LLVM and Clang
-        uses: rustdesk-org/install-llvm-action-32bit@master
+        uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce # master (2026-12-23)
         with:
           version: ${{ env.LLVM_VERSION }}
           
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -258,18 +264,18 @@ jobs:
           data: '{"uuid": "${{ env.uuid }}", "status": "10% complete"}'
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (branch, 2026-12-23)
         with:
           toolchain: nightly-2023-10-13-${{ matrix.job.target }} # must use nightly here, because of abi_thiscall feature required
           targets: ${{ matrix.job.target }}
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ matrix.job.os }}-sciter
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -278,7 +284,7 @@ jobs:
           data: '{"uuid": "${{ env.uuid }}", "status": "20% complete"}'
 
       - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
@@ -364,7 +370,7 @@ jobs:
           sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -409,7 +415,7 @@ jobs:
           fi
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -417,165 +423,263 @@ jobs:
           customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
           data: '{"uuid": "${{ env.uuid }}", "status": "70% complete, this step takes about 5 minutes, be patient."}'
       
-      # Audit #334 P06: without a signing service, sign with the code-signing certificate issued by
-      # the PIKSRV root CA (owner decision 24.10.2026: own CA, no purchased certificate).
-      # Only files without a valid signature are signed; an RFC 3161 timestamp keeps the
-      # signature valid after the certificate expires.
-      - name: self-sign dlls
-        if: ${{ env.SIGN_BASE_URL == '' }}
-        shell: pwsh
-        env:
-          PFX_B64: ${{ secrets.SELF_SIGN_PFX_B64 }}
-          PFX_PASS: ${{ secrets.SELF_SIGN_PFX_PASSWORD }}
-        run: |
-          if (-not $env:PFX_B64) { Write-Host "self-sign skipped: SELF_SIGN_PFX_B64 is not set"; exit 0 }
-          $pfx = Join-Path $env:RUNNER_TEMP "pikadm-codesign.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
-          try {
-            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
-              Where-Object FullName -like '*\x64\*' | Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw "signtool.exe not found" }
-            $files = @(Get-ChildItem ./Release/*.dll, ./Release/*.exe -File -ErrorAction SilentlyContinue |
-              Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }).FullName
-            if (-not $files) { Write-Host "self-sign: nothing to sign"; exit 0 }
-            $signed = $false
-            foreach ($tsa in 'http://timestamp.digicert.com', 'http://timestamp.sectigo.com', 'http://timestamp.globalsign.com/tsa/r6advanced1') {
-              & $signtool.FullName sign /fd sha256 /f $pfx /p $env:PFX_PASS /tr $tsa /td sha256 $files
-              if ($LASTEXITCODE -eq 0) { $signed = $true; break }
-              Write-Host "self-sign: timestamp server $tsa failed, trying the next one"
-            }
-            if (-not $signed) { throw "self-sign failed for every timestamp server" }
-            foreach ($f in $files) { $s = Get-AuthenticodeSignature $f; Write-Host "self-signed $(Split-Path $f -Leaf): $($s.Status) $($s.SignerCertificate.Subject)" }
-          } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
-
-      - name: zip dlls
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Compress-Archive -Path ./Release/*.dll, ./Release/*.exe -DestinationPath ./Release/unsigned_files.zip -CompressionLevel Fastest
-
-      - name: sign dlls
-        continue-on-error: true
-        shell: bash
-        run: |
-          if [ ! -z "${{ secrets.SIGN_BASE_URL }}" ] && [ ! -z "${{ secrets.SIGN_API_KEY }}" ]; then
-            curl -X POST -F "file=@./Release/unsigned_files.zip" \
-              -H "X-API-KEY: ${{ secrets.SIGN_API_KEY }}" \
-              -m 900 \
-              "${{ secrets.SIGN_BASE_URL }}/sign/" -o ./Release/signed_files.zip
-          else
-            echo "Signing skipped - signing URL or API key not configured"
-            cp ./Release/unsigned_files.zip ./Release/signed_files.zip
-          fi
-
-      - name: unzip dlls
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Expand-Archive -Path ./Release/signed_files.zip -DestinationPath ./Release/ -Force
-          Remove-Item ./Release/unsigned_files.zip
-          Remove-Item ./Release/signed_files.zip
-
       - name: Create custom.txt file
         shell: bash
         run: |
           echo -n "${{ env.custom }}" | cat > ./Release/custom.txt
 
-      - name: Build self-extracted executable
+      # PIKADM (security audit 23.12.2026, H1): no signing in this job, it runs third-party actions. The payload
+      # goes to sign-payload (sign-windows.yml); pack-windows-x86 packs the exe from the SIGNED payload,
+      # sign-installers signs it, publish-windows-x86 sends it to the portal.
+      - name: Name the main executable
         shell: bash
         run: |
           mv "./Release/rustdesk.exe" "./Release/${{ env.appname }}.exe" || echo "rustdesk.exe"
-          sed -i '/dpiAware/d' res/manifest.xml
-          pushd ./libs/portable
-          pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../Release/ -o . -e "../../Release/${{ env.appname }}.exe"
-          popd
-          mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk.exe"
 
-      - name: Report Status
-        uses: fjogeleit/http-request-action@v1
-        continue-on-error: true
+      - name: Upload unsigned payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-payload-unsigned
+          path: ./Release/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+      # What pack-windows-x86 needs from this tree: the portable packer (with Runner.res and the app name
+      # already patched in), res/ and Cargo.toml/Cargo.lock for the packer's profile and dependency versions.
+      - name: Upload packaging kit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-pack-kit
+          path: |
+            ./Cargo.toml
+            ./Cargo.lock
+            ./res/
+            ./libs/portable/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: failed
+        if: failure()
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
           customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "85% complete"}'
+          data: '{"uuid": "${{ env.uuid }}", "status": "Generation failed, try again"}'
 
-      # Audit #334 P06: without a signing service, sign with the code-signing certificate issued by
-      # the PIKSRV root CA (owner decision 24.10.2026: own CA, no purchased certificate).
-      # Only files without a valid signature are signed; an RFC 3161 timestamp keeps the
-      # signature valid after the certificate expires.
-      - name: self-sign exe
-        if: ${{ env.SIGN_BASE_URL == '' }}
-        shell: pwsh
+      - name: failed
+        if: cancelled()
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
+        with:
+          url: ${{ env.STATUS_URL }}
+          method: 'POST'
+          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
+          data: '{"uuid": "${{ env.uuid }}", "status": "Generation cancelled, try again"}'
+
+  sign-payload:
+    name: Sign payload
+    needs: [build-for-windows-sciter]
+    permissions: {}
+    uses: ./.github/workflows/sign-windows.yml
+    with:
+      unsigned-artifact: win-payload-unsigned
+      signed-artifact: win-payload-signed
+      files: "*.dll,*.exe"
+    secrets:
+      SELF_SIGN_PFX_B64: ${{ secrets.SELF_SIGN_PFX_B64 }}
+      SELF_SIGN_PFX_PASSWORD: ${{ secrets.SELF_SIGN_PFX_PASSWORD }}
+
+  # No signing secret here: packs the signed payload into the self-extracting exe.
+  pack-windows-x86:
+    name: Pack exe
+    needs: [sign-payload]
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions: {}
+    steps:
+      - name: Download packaging kit
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-pack-kit
+          path: .
+
+      - name: Download signed payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-payload-signed
+          path: Release
+
+      - name: install python deps
+        run: |
+          pip install requests pyzipper
+
+      - name: Download, Decrypt, and Mask
+        shell: python
         env:
-          PFX_B64: ${{ secrets.SELF_SIGN_PFX_B64 }}
-          PFX_PASS: ${{ secrets.SELF_SIGN_PFX_PASSWORD }}
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
-          if (-not $env:PFX_B64) { Write-Host "self-sign skipped: SELF_SIGN_PFX_B64 is not set"; exit 0 }
-          $pfx = Join-Path $env:RUNNER_TEMP "pikadm-codesign.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
-          try {
-            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
-              Where-Object FullName -like '*\x64\*' | Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw "signtool.exe not found" }
-            $files = @(Get-ChildItem ./SignOutput/*.exe -File -ErrorAction SilentlyContinue |
-              Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }).FullName
-            if (-not $files) { Write-Host "self-sign: nothing to sign"; exit 0 }
-            $signed = $false
-            foreach ($tsa in 'http://timestamp.digicert.com', 'http://timestamp.sectigo.com', 'http://timestamp.globalsign.com/tsa/r6advanced1') {
-              & $signtool.FullName sign /fd sha256 /f $pfx /p $env:PFX_PASS /tr $tsa /td sha256 $files
-              if ($LASTEXITCODE -eq 0) { $signed = $true; break }
-              Write-Host "self-sign: timestamp server $tsa failed, trying the next one"
-            }
-            if (-not $signed) { throw "self-sign failed for every timestamp server" }
-            foreach ($f in $files) { $s = Get-AuthenticodeSignature $f; Write-Host "self-signed $(Split-Path $f -Leaf): $($s.Status) $($s.SignerCertificate.Subject)" }
-          } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+          import requests
+          import pyzipper
+          import io
+          import os
+          import json
 
-      - name: zip exe
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Compress-Archive -Path ./SignOutput/*.exe -DestinationPath ./SignOutput/unsigned_files.zip -CompressionLevel Fastest
+          r = requests.get('${{ fromJson(inputs.zip_url).url }}/get_zip?filename=${{ fromJson(inputs.zip_url).file }}')
+          r.raise_for_status()
 
-      - name: sign exe
-        continue-on-error: true
+          try:
+              with pyzipper.AESZipFile(io.BytesIO(r.content)) as zf:
+                  zf.setpassword(os.environ['ZIP_PASSWORD'].encode())
+                  with zf.open('secrets.json') as f:
+                      secrets = json.load(f)
+          except Exception as e:
+              print(f"Error: Could not decrypt ZIP. Check if password matches. {e}")
+              exit(1)
+
+          with open(os.environ['GITHUB_ENV'], 'a') as env_file:
+              for key, value in secrets.items():
+                  print(f"::add-mask::{value}")
+                  env_file.write(f"{key}={value}\n")
+
+          print("Secrets loaded into environment.")
+
+      # The packer is built on its own: the RustDesk workspace is not here. Same 32-bit toolchain as the build
+      # job, RustDesk's [profile.release] and the dependency versions of its Cargo.lock.
+      - name: Build self-extracted executable
         shell: bash
+        env:
+          PACKER_TOOLCHAIN: nightly-2023-10-13-i686-pc-windows-msvc
         run: |
-          if [ ! -z "${{ secrets.SIGN_BASE_URL }}" ] && [ ! -z "${{ secrets.SIGN_API_KEY }}" ]; then
-            curl -X POST -F "file=@./SignOutput/unsigned_files.zip" \
-              -H "X-API-KEY: ${{ secrets.SIGN_API_KEY }}" \
-              -m 900 \
-              "${{ secrets.SIGN_BASE_URL }}/sign/" -o ./SignOutput/signed_files.zip
+          set -euo pipefail
+          # as dtolnay/rust-toolchain does in the build job
+          rustup toolchain install "$PACKER_TOOLCHAIN" --profile minimal --no-self-update --force-non-host
+          export RUSTUP_TOOLCHAIN="$PACKER_TOOLCHAIN"
+          rustc -vV
+          sed -i '/dpiAware/d' res/manifest.xml
+          python3 - <<'PY'
+          import re
+          root = open('Cargo.toml', encoding='utf-8').read()
+          profile = re.search(r'(?ms)^\[profile\.release\]\n.*?(?=^\[|\Z)', root)
+          with open('libs/portable/Cargo.toml', 'a', encoding='utf-8') as f:
+              f.write('\n' + (profile.group(0).rstrip() + '\n\n' if profile else '') + '[workspace]\n')
+          PY
+          cp Cargo.lock libs/portable/Cargo.lock
+          tail -n 20 libs/portable/Cargo.toml
+          pushd ./libs/portable
+          # The workspace lock lists every RustDesk crate; let cargo drop what the packer does not use (versions of
+          # the rest stay as locked), so generate.py's `cargo build --locked` (1.5.x) accepts it.
+          cargo fetch
+          # cargo fetch may resolve a crate the workspace lock did not pin: refuse anything that is not in
+          # RustDesk's own Cargo.lock with the same version (security review 23.12, Low).
+          python3 - <<'PY'
+          import re, sys
+          def pkgs(path):
+              text = open(path, encoding='utf-8').read().replace('\r\n', '\n')
+              return set(re.findall(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"', text))
+          root, packer = pkgs('../../Cargo.lock'), pkgs('Cargo.lock')
+          if not packer:
+              sys.exit('::error::the packer Cargo.lock has no packages')
+          extra = sorted(packer - root)
+          if extra:
+              print('::error::packer Cargo.lock has crates not pinned by RustDesk Cargo.lock: ' + ', '.join(n + ' ' + v for n, v in extra))
+              sys.exit(1)
+          print(f'packer Cargo.lock: {len(packer)} crates, all pinned by RustDesk Cargo.lock')
+          PY
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../Release/ -o . -e "../../Release/${{ env.appname }}.exe"
+          popd
+          mkdir -p ./SignOutput
+          mv ./libs/portable/target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk.exe"
+
+      - name: Upload unsigned exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-installers-unsigned
+          path: ./SignOutput/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-installers:
+    name: Sign exe
+    needs: [pack-windows-x86]
+    permissions: {}
+    uses: ./.github/workflows/sign-windows.yml
+    with:
+      unsigned-artifact: win-installers-unsigned
+      signed-artifact: win-installers-signed
+      files: "*.exe"
+    secrets:
+      SELF_SIGN_PFX_B64: ${{ secrets.SELF_SIGN_PFX_B64 }}
+      SELF_SIGN_PFX_PASSWORD: ${{ secrets.SELF_SIGN_PFX_PASSWORD }}
+
+  # No signing secret here: sends the signed exe to the portal, then the signature and install checks
+  # (Windows runner for the install smoke).
+  publish-windows-x86:
+    name: Publish exe to the portal
+    needs: [sign-installers]
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions: {}
+    steps:
+      - name: Download signed exe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-installers-signed
+          path: SignOutput
+
+      - name: install python deps
+        run: |
+          pip install requests pyzipper
+
+      - name: Download, Decrypt, and Mask
+        shell: python
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          import requests
+          import pyzipper
+          import io
+          import os
+          import json
+
+          r = requests.get('${{ fromJson(inputs.zip_url).url }}/get_zip?filename=${{ fromJson(inputs.zip_url).file }}')
+          r.raise_for_status()
+
+          try:
+              with pyzipper.AESZipFile(io.BytesIO(r.content)) as zf:
+                  zf.setpassword(os.environ['ZIP_PASSWORD'].encode())
+                  with zf.open('secrets.json') as f:
+                      secrets = json.load(f)
+          except Exception as e:
+              print(f"Error: Could not decrypt ZIP. Check if password matches. {e}")
+              exit(1)
+
+          with open(os.environ['GITHUB_ENV'], 'a') as env_file:
+              for key, value in secrets.items():
+                  print(f"::add-mask::{value}")
+                  env_file.write(f"{key}={value}\n")
+
+          print("Secrets loaded into environment.")
+
+      - name: Send exe to the portal
+        shell: bash
+        env:
+          CALLBACK_BASE: ${{ fromJson(inputs.zip_url).url }}
+        run: |
+          set -euo pipefail
+          mv ./SignOutput/rustdesk.exe "./SignOutput/${filename}.exe"
+          if [ "${rdgen:-}" = "true" ]; then status_url="$CALLBACK_BASE/updategh"; else status_url="${apiServer:-}/api/updategh"; fi
+          curl -sS -o /dev/null -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${token}" \
+            -d "{\"uuid\": \"${uuid}\", \"status\": \"90% complete\"}" "$status_url" || true
+          if [ "${rdgen:-}" = "true" ]; then
+            curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${token}" \
+              -F "file=@./SignOutput/${filename}.exe" -F "uuid=${uuid}" "$CALLBACK_BASE/save_custom_client"
           else
-            echo "Signing skipped - signing URL or API key not configured"
-            cp ./SignOutput/unsigned_files.zip ./SignOutput/signed_files.zip
+            curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${token}" \
+              -F "file=@./SignOutput/${filename}.exe" "${apiServer:-}/api/save_custom_client"
           fi
-
-      - name: unzip exe
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Expand-Archive -Path ./SignOutput/signed_files.zip -DestinationPath ./SignOutput/ -Force
-          Remove-Item ./SignOutput/unsigned_files.zip
-          Remove-Item ./SignOutput/signed_files.zip
-
-      - name: rename rustdesk.exe to filename.exe
-        run: |
-          mv ./SignOutput/rustdesk.exe "./SignOutput/${{ env.filename }}.exe" || echo "rustdesk"
-
-      - name: send file to rdgen server
-        if: ${{ env.rdgen == 'true' }}
-        shell: bash
-        run: |
-          curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.exe" -F "uuid=${{ env.uuid }}" ${{ fromJson(inputs.zip_url).url }}/save_custom_client
-
-      - name: send file to api server
-        if: ${{ env.rdgen == 'false' }}
-        shell: bash
-        run: |
-          curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.exe" ${{ env.apiServer }}/api/save_custom_client
 
       # Codex audit #447: an explicit signature acceptance, separate from the install smoke.
       # The runner does not trust the PIKSRV root, so Windows reports UnknownError for a
@@ -584,43 +688,11 @@ jobs:
       # timestamp is present. A tampered copy must report HashMismatch.
       # Runs after delivery and does not block it; a failure is a red step in the log.
       - name: verify signature (pinned PIKSRV root)
-        if: ${{ env.SIGN_BASE_URL == '' }}
         continue-on-error: true
         shell: pwsh
         env:
-          PIKSRV_ROOT_PEM: |
-            -----BEGIN CERTIFICATE-----
-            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
-            rXaQo0s=
-            -----END CERTIFICATE-----
-          PIKSRV_ROOT_SHA1: 1327EF1D404A06A82199CE5AF88018DE27CD616E
+          PIKSRV_ROOT_PEM: "<PEM of the root CA that issued your code-signing certificate>"
+          PIKSRV_ROOT_SHA1: "<SHA-1 thumbprint of that root CA>"
         run: |
           $exe = (Resolve-Path "./SignOutput/${{ env.filename }}.exe").Path
           $sig = Get-AuthenticodeSignature $exe
@@ -682,27 +754,10 @@ jobs:
           Write-Host "install smoke: PASS (installed, service started, uninstalled)"
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
-        with:
-          url: ${{ env.STATUS_URL }}
-          method: 'POST'
-          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "Success"}'
-
-      - name: failed
-        if: failure()
-        uses: fjogeleit/http-request-action@v1
-        with:
-          url: ${{ env.STATUS_URL }}
-          method: 'POST'
-          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "Generation failed, try again"}'
-
-      - name: failed
-        if: cancelled()
-        uses: fjogeleit/http-request-action@v1
-        with:
-          url: ${{ env.STATUS_URL }}
-          method: 'POST'
-          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "Generation cancelled, try again"}'
+        shell: bash
+        env:
+          CALLBACK_BASE: ${{ fromJson(inputs.zip_url).url }}
+        run: |
+          if [ "${rdgen:-}" = "true" ]; then status_url="$CALLBACK_BASE/updategh"; else status_url="${apiServer:-}/api/updategh"; fi
+          curl -sS -o /dev/null -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${token}" \
+            -d "{\"uuid\": \"${uuid}\", \"status\": \"Success\"}" "$status_url"

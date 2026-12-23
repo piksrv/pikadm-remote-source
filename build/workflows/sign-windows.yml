@@ -1,0 +1,171 @@
+# PIKADM (security audit 23.12.2026, finding H1): the only place that sees the code-signing certificate
+# (SELF_SIGN_PFX_B64 / SELF_SIGN_PFX_PASSWORD, issued by the PIKSRV root CA, audit #334 P06).
+#
+# Rules for this file:
+#   - no third-party actions: only GitHub's own download/upload-artifact, pinned by full commit SHA,
+#     and our own PowerShell steps;
+#   - the secrets are given to ONE step through its own env, never to the job or the workflow;
+#   - the password never reaches a command line: the PFX is imported into the CurrentUser\My store with a
+#     SecureString, signtool signs by thumbprint (/sha1), and every certificate the import added is
+#     deleted in an always() step, with its private key;
+#   - the job builds nothing and runs nothing from the artifact: it signs files and checks the signatures.
+name: Sign Windows files (PIKSRV code signing)
+
+on:
+  workflow_call:
+    inputs:
+      unsigned-artifact:
+        description: "Artifact (from this run) with the files to sign"
+        required: true
+        type: string
+      signed-artifact:
+        description: "Artifact to upload the same tree to, signed"
+        required: true
+        type: string
+      files:
+        description: "Comma-separated patterns, at the top of the artifact, of the files to sign (e.g. *.dll,*.exe)"
+        required: true
+        type: string
+    secrets:
+      SELF_SIGN_PFX_B64:
+        required: true
+      SELF_SIGN_PFX_PASSWORD:
+        required: true
+
+permissions: {}
+
+jobs:
+  sign:
+    name: sign ${{ inputs.files }}
+    # GitHub-hosted on purpose: a fresh VM per job, never a shared self-hosted runner.
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - name: Download unsigned files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.unsigned-artifact }}
+          path: payload
+
+      # The thumbprints in CurrentUser\My before the import: everything else in that store is ours and is
+      # deleted by the always() step below, even if this step dies half-way through the import.
+      - name: Snapshot the certificate store
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # WriteAllLines creates the file even when the store is empty (Set-Content with no input would not).
+          [IO.File]::WriteAllLines((Join-Path $env:RUNNER_TEMP 'pikadm-store-before.txt'),
+            [string[]]@(Get-ChildItem Cert:\CurrentUser\My | ForEach-Object Thumbprint))
+
+      - name: Sign with the PIKSRV code-signing certificate
+        shell: powershell
+        env:
+          PFX_B64: ${{ secrets.SELF_SIGN_PFX_B64 }}
+          PFX_PASS: ${{ secrets.SELF_SIGN_PFX_PASSWORD }}
+          SIGN_FILES: ${{ inputs.files }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A secret saved from Windows PowerShell may carry a UTF-8 BOM or a line break. GitHub masks the raw
+          # value only, so a cleaned copy is masked before any use (rdgen#16, 18.12.2026).
+          $pass = "$env:PFX_PASS".TrimStart([char]0xFEFF).Trim()
+          if (-not $pass) { throw 'SELF_SIGN_PFX_PASSWORD is empty' }
+          if ($pass -ne $env:PFX_PASS) { Write-Output "::add-mask::$pass" }
+          $b64 = "$env:PFX_B64" -replace '[^A-Za-z0-9+/=]', ''
+          if (-not $b64) { throw 'SELF_SIGN_PFX_B64 is empty' }
+          $secure = ConvertTo-SecureString -String $pass -AsPlainText -Force
+          Remove-Variable pass
+          $env:PFX_PASS = $null
+
+          $patterns = @("$env:SIGN_FILES" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          $all = @(foreach ($p in $patterns) { Get-ChildItem -Path (Join-Path 'payload' $p) -File -ErrorAction SilentlyContinue })
+          if (-not $all) { throw "no files match '$env:SIGN_FILES' in the artifact" }
+          # Files that already carry a valid signature (vendor drivers, Microsoft runtimes) are left alone.
+          $files = @($all | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' } | ForEach-Object FullName)
+          if (-not $files) { Write-Output 'sign: every file is already validly signed'; exit 0 }
+
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object FullName -like '*\x64\*' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found' }
+
+          $pfx = Join-Path $env:RUNNER_TEMP 'pikadm-codesign.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($b64))
+            Remove-Variable b64
+            # Non-exportable private key in the user's store; the PFX file is gone right after the import.
+            $imported = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure)
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+            $secure.Dispose()
+          }
+          $leaf = $imported | Where-Object { $_.HasPrivateKey -and ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3') } | Select-Object -First 1
+          if (-not $leaf) { throw 'the PFX has no code-signing certificate with a private key' }
+          $leaf.Thumbprint | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'pikadm-signer.txt') -Encoding ascii
+          Write-Output "signer: $($leaf.Subject) thumbprint $($leaf.Thumbprint) valid to $($leaf.NotAfter.ToString('yyyy-MM-dd'))"
+
+          $signed = $false
+          foreach ($tsa in 'http://timestamp.digicert.com', 'http://timestamp.sectigo.com', 'http://timestamp.globalsign.com/tsa/r6advanced1') {
+            & $signtool.FullName sign /fd sha256 /s My /sha1 $leaf.Thumbprint /tr $tsa /td sha256 $files
+            if ($LASTEXITCODE -eq 0) { $signed = $true; break }
+            Write-Output "sign: timestamp server $tsa failed, trying the next one"
+          }
+          if (-not $signed) { throw 'signing failed with every timestamp server' }
+          $files | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'pikadm-signed-files.txt') -Encoding utf8
+
+      - name: Remove the certificate and its key from the store
+        if: always()
+        shell: powershell
+        run: |
+          $list = Join-Path $env:RUNNER_TEMP 'pikadm-store-before.txt'
+          # No snapshot means the signing step never ran, so nothing was imported.
+          if (-not (Test-Path $list)) { Write-Output 'no store snapshot: nothing was imported'; exit 0 }
+          $before = @(Get-Content $list)
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'pikadm-codesign.pfx') -Force -ErrorAction SilentlyContinue
+          $left = 0
+          foreach ($cert in @(Get-ChildItem Cert:\CurrentUser\My | Where-Object { $before -notcontains $_.Thumbprint })) {
+            Write-Output "removing $($cert.Subject) $($cert.Thumbprint)"
+            Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force -ErrorAction Continue
+            if (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)") { $left++ }
+          }
+          if ($left) { throw "$left certificate(s) are still in CurrentUser\My" }
+          Write-Output 'certificate store is back to its state before the import'
+
+      # Codex audit #447: the runner does not trust the PIKSRV root, so Windows reports UnknownError for a
+      # correct signature; it is accepted only when the chain builds to the pinned PIKSRV Root CA, the leaf is
+      # the certificate this job imported and an RFC 3161 timestamp is present. No secrets in this step.
+      - name: Verify signatures (pinned PIKSRV root)
+        shell: pwsh
+        env:
+          PIKSRV_ROOT_PEM: "<PEM of the root CA that issued your code-signing certificate>"
+          PIKSRV_ROOT_SHA1: "<SHA-1 thumbprint of that root CA>"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $listFile = Join-Path $env:RUNNER_TEMP 'pikadm-signed-files.txt'
+          if (-not (Test-Path $listFile)) { Write-Output 'verify: nothing was signed in this job'; exit 0 }
+          $signer = (Get-Content (Join-Path $env:RUNNER_TEMP 'pikadm-signer.txt')).Trim()
+          $root = [Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($env:PIKSRV_ROOT_PEM)
+          if ($root.Thumbprint -ne $env:PIKSRV_ROOT_SHA1) { throw 'pinned root PEM does not match its thumbprint' }
+          foreach ($f in @(Get-Content $listFile)) {
+            $sig = Get-AuthenticodeSignature $f
+            $name = Split-Path $f -Leaf
+            if (-not $sig.SignerCertificate) { throw "$name is not signed" }
+            if ($sig.Status -notin 'Valid', 'UnknownError') { throw "${name}: unexpected status $($sig.Status)" }
+            if ($sig.SignerCertificate.Thumbprint -ne $signer) { throw "$name is signed by $($sig.SignerCertificate.Subject), not by the PIKSRV certificate" }
+            if (-not $sig.TimeStamperCertificate) { throw "$name has no RFC 3161 timestamp" }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.TrustMode = [Security.Cryptography.X509Certificates.X509ChainTrustMode]::CustomRootTrust
+            [void]$chain.ChainPolicy.CustomTrustStore.Add($root)
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+            if (-not $chain.Build($sig.SignerCertificate)) { throw "${name}: chain to PIKSRV Root CA failed: $(($chain.ChainStatus | ForEach-Object Status) -join ', ')" }
+            $top = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+            if ($top.Thumbprint -ne $root.Thumbprint) { throw "${name}: chain ends at $($top.Subject), not the pinned root" }
+            Write-Output "verified $name ($($sig.Status)): signer=$($sig.SignerCertificate.Subject) timestamp=$($sig.TimeStamperCertificate.Subject)"
+          }
+
+      - name: Upload signed files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.signed-artifact }}
+          path: payload
+          if-no-files-found: error
+          retention-days: 1

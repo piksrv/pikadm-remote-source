@@ -33,24 +33,33 @@ env:
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
   VERSION: "${{ inputs.version }}"
   NDK_VERSION: "r27c"
-  #signing keys env variable checks
-  ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
-  MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
+  # PIKADM (security audit 23.12.2026, H1): no signing secret is set at workflow or job level any more.
+  # The release key reaches only the "Sign APKs" step of the sign-android job, which has no third-party
+  # actions; the build jobs never see it.
   UPLOAD_ARTIFACT: 'true'
-  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}"
   STATUS_URL: "${{ fromJson(inputs.zip_url).url }}/updategh"
+  # Certificate of the PIKADM release key (CN=PIKADM, O=PIKSRV, C=RU, 18.12.2026). Public, not a secret:
+  # publish-android refuses an APK signed by anything else.
+  PIKADM_APK_CERT_SHA256: "<SHA-256 of your APK signing certificate, lowercase hex>"
+
+permissions:
+  contents: read
 
 jobs:
   generate-bridge-linux:
     uses: ./.github/workflows/bridge.yml
+    permissions:
+      contents: read
     with:
       version: ${{ inputs.version }}
 
   build-rustdesk-android:
     needs: [generate-bridge-linux]
     name: build rustdesk android apk ${{ matrix.job.target }}
+    permissions:
+      contents: read
     # PIKADM: repository variable RDGEN_ANDROID_RUNNER = runner label (e.g. rdgen, our ephemeral runner on
-    # ai.piksrv.ru); empty or unset = GitHub-hosted as before. Rolling back is clearing the variable.
+    # our own server); empty or unset = GitHub-hosted as before. Rolling back is clearing the variable.
     runs-on: ${{ vars.RDGEN_ANDROID_RUNNER || matrix.job.os }}
     strategy:
       fail-fast: false
@@ -83,6 +92,8 @@ jobs:
           pip install requests pyzipper
       - name: Download, Decrypt, and Mask
         shell: python
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
           import requests
           import pyzipper
@@ -92,10 +103,10 @@ jobs:
 
           r = requests.get('${{ fromJson(inputs.zip_url).url }}/get_zip?filename=${{ fromJson(inputs.zip_url).file }}')
           r.raise_for_status()
-          
+
           try:
               with pyzipper.AESZipFile(io.BytesIO(r.content)) as zf:
-                  zf.setpassword('${{ secrets.ZIP_PASSWORD }}'.encode())
+                  zf.setpassword(os.environ['ZIP_PASSWORD'].encode())
                   with zf.open('secrets.json') as f:
                       secrets = json.load(f)
           except Exception as e:
@@ -111,7 +122,7 @@ jobs:
 
       - name: Finalize and Cleanup zip/json
         if: always() # Run even if previous steps fail
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         with:
           url: ${{ env.STATUS_URL }}
           method: 'POST'
@@ -119,7 +130,7 @@ jobs:
           data: '{"uuid": "${{ env.uuid }}"}'
 
       - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871 # main (2026-12-23)
         with:
           tool-cache: false
           android: false
@@ -130,7 +141,7 @@ jobs:
           swap-storage: false
 
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v6
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6.4.1
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
@@ -147,7 +158,7 @@ jobs:
           echo "STATUS_URL=${{ env.apiServer }}/api/updategh" >> $GITHUB_ENV
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -199,7 +210,7 @@ jobs:
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: rustdesk/rustdesk
           ref: refs/tags/${{ env.VERSION }}
@@ -207,7 +218,7 @@ jobs:
        
       - name: Checkout source code
         if: ${{ env.VERSION == 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: rustdesk/rustdesk
           submodules: recursive
@@ -215,7 +226,7 @@ jobs:
       # PIKADM: this repository is private, so raw.githubusercontent.com would answer 404 without a token.
       # Take our patches from a sparse checkout of the repository itself, next to the RustDesk sources.
       - name: Checkout PIKADM patches
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: pikadm-builder-src
           sparse-checkout: .github/patches
@@ -251,11 +262,32 @@ jobs:
           cat "$GITHUB_OUTPUT"
           grep -nE 'compileSdk|targetSdk|minSdk' flutter/android/app/build.gradle || true
 
+      # PIKADM: our own step instead of subosito/flutter-action, which calls actions/cache by tag inside and so
+      # cannot run once the repository requires actions pinned by SHA. The archive is checked against the
+      # sha256 of Flutter's own release manifest.
       - name: Install flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+        shell: bash
+        env:
+          FLUTTER_WANT: ${{ env.ANDROID_FLUTTER_VERSION }}
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/flutter/stable-${FLUTTER_WANT}-x64"
+          if [ ! -x "$dest/bin/flutter" ]; then
+            read -r url sha < <(curl -fsSL --retry 3 https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json |
+              python3 -c 'import json, os, sys; m = json.load(sys.stdin); v = os.environ["FLUTTER_WANT"]; r = [x for x in m["releases"] if x["channel"] == "stable" and x["version"] == v and x.get("dart_sdk_arch", "x64") == "x64"]; r or sys.exit("flutter " + v + " is not in the release manifest"); print(m["base_url"] + "/" + r[0]["archive"], r[0]["sha256"])')
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/flutter.tar.xz" "$url"
+            echo "$sha  $RUNNER_TEMP/flutter.tar.xz" | sha256sum -c -
+            rm -rf "$dest.tmp" && mkdir -p "$dest.tmp"
+            tar -xJf "$RUNNER_TEMP/flutter.tar.xz" -C "$dest.tmp" --strip-components=1
+            rm -rf "$dest" && mv "$dest.tmp" "$dest" && rm -f "$RUNNER_TEMP/flutter.tar.xz"
+          fi
+          git config --global --add safe.directory "$dest"
+          echo "FLUTTER_ROOT=$dest" >> "$GITHUB_ENV"
+          echo "PUB_CACHE=$HOME/.pub-cache" >> "$GITHUB_ENV"
+          echo "$dest/bin" >> "$GITHUB_PATH"
+          echo "$dest/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$dest/bin/flutter" --version
 
       - name: Patch flutter
         continue-on-error: true
@@ -264,7 +296,7 @@ jobs:
           [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]] && git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
   
 
-      - uses: nttld/setup-ndk@v1
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
         id: setup-ndk
         with:
           ndk-version: ${{ steps.tc.outputs.ndk }}
@@ -272,14 +304,14 @@ jobs:
 
       - name: Restore vcpkg binary cache (1.5.x)
         if: ${{ steps.tc.outputs.vcpkg_files_cache == 'true' }}
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/vcpkg-bincache
           # One entry per vcpkg baseline and target: saved by the first successful build, reused after.
           key: vcpkg-bin-android-${{ steps.tc.outputs.vcpkg_commit }}-${{ matrix.job.target }}
 
       - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.tc.outputs.vcpkg_binary_sources }}
         with:
@@ -318,18 +350,18 @@ jobs:
         shell: bash
 
       - name: Restore bridge files
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact
           path: ./
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (branch, 2026-12-23)
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: rustdesk-lib-cache-android # TODO: drop '-android' part after caches are invalidated
           key: ${{ matrix.job.target }}
@@ -493,7 +525,7 @@ jobs:
           sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -542,13 +574,13 @@ jobs:
           esac
 
       - name: Upload Rustdesk library to Artifacts
-        uses: actions/upload-artifact@master
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: librustdesk.so.${{ matrix.job.target }}
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -622,12 +654,12 @@ jobs:
             ;;
           esac
           popd
-          mkdir -p signed-apk; pushd signed-apk
+          mkdir -p unsigned-apk; pushd unsigned-apk
           mv ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk ./${{ env.filename }}-${{ matrix.job.arch }}.apk
           popd
 
       - name: Report Status
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
         continue-on-error: true
         with:
           url: ${{ env.STATUS_URL }}
@@ -635,12 +667,54 @@ jobs:
           customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
           data: '{"uuid": "${{ env.uuid }}", "status": "75% complete"}'
       
-      # PIKADM (18.12.2026): sign with the PIKADM release key from this repo's secrets. Not r0adkll/sign-android-release:
-      # it passes the keystore password on the apksigner command line (`--ks-pass pass:...`) and the run log showed
-      # it in clear text. apksigner reads the passwords from the environment here; the keystore lives in RUNNER_TEMP
-      # only for this step. Any failure fails the build: a debug-signed APK must never reach the portal.
-      - name: Sign APK with the PIKADM release key
-        if: env.ANDROID_SIGNING_KEY != null
+      # PIKADM (security audit 23.12.2026, H1): this job runs third-party actions and the RustDesk build, so it
+      # gets no signing secret. It hands the unsigned APK to sign-android (GitHub's own actions + our shell only);
+      # publish-android checks the signer and sends the signed APKs to the portal.
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-apk-${{ matrix.job.arch }}
+          path: ./unsigned-apk/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: failed
+        if: failure()
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
+        with:
+          url: ${{ env.STATUS_URL }}
+          method: 'POST'
+          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
+          data: '{"uuid": "${{ env.uuid }}", "status": "Generation failed, try again"}'
+
+      - name: failed
+        if: cancelled()
+        uses: fjogeleit/http-request-action@c0b95d02a088b47c1f2f4db04fd8af8bd19eee54 # v1.16.6
+        with:
+          url: ${{ env.STATUS_URL }}
+          method: 'POST'
+          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
+          data: '{"uuid": "${{ env.uuid }}", "status": "Generation cancelled, try again"}'
+
+  # PIKADM (security audit 23.12.2026, H1): the release key is used only here. No third-party actions in this job:
+  # GitHub's own download/upload-artifact pinned by SHA and our shell. GitHub-hosted on purpose (a fresh VM),
+  # never the self-hosted rdgen runner. The passwords reach apksigner through the environment (--ks-pass env:),
+  # the keystore lives in RUNNER_TEMP for this one step.
+  sign-android:
+    name: sign APKs (PIKADM release key)
+    needs: [build-rustdesk-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Download unsigned APKs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-apk-*
+          merge-multiple: true
+          path: apk
+
+      - name: Sign APKs with the PIKADM release key
         shell: bash
         env:
           PIKADM_KS_B64: ${{ secrets.ANDROID_SIGNING_KEY }}
@@ -649,6 +723,7 @@ jobs:
           PIKADM_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          [ -n "${PIKADM_KS_B64:-}" ] || { echo "::error::ANDROID_SIGNING_KEY is not set: a debug-signed APK must never reach the portal"; exit 1; }
           # The secrets were stored with a UTF-8 BOM (and may end with a line break). GitHub masks only the raw
           # value, so a cleaned copy would print unmasked: clean, then mask the cleaned copy before any use.
           clean() { local v="${1#$'\xef\xbb\xbf'}"; v="${v//$'\r'/}"; v="${v//$'\n'/}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; printf '%s' "$v"; }
@@ -658,69 +733,127 @@ jobs:
             echo "::add-mask::$value"
             export "$name=$value"
           done
-          bt=$(ls -d /usr/local/lib/android/sdk/build-tools/*/ | sort -V | tail -n 1)
+          bt=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
           echo "build-tools: $bt"
           ks="$RUNNER_TEMP/pikadm-release.p12"
           trap 'rm -f "$ks"' EXIT
-          # The secret may carry a BOM or line breaks; decode leniently, as r0adkll (Node Buffer.from) did:
-          # URL-safe letters mapped, everything outside the base64 alphabet dropped.
+          # The secret may carry a BOM or line breaks; decode leniently: URL-safe letters mapped, everything
+          # outside the base64 alphabet dropped.
           python3 -c 'import base64, os, re, sys; v = os.environ["PIKADM_KS_B64"].replace("-", "+").replace("_", "/"); v = re.sub(r"[^A-Za-z0-9+/]", "", v); sys.stdout.buffer.write(base64.b64decode(v + "=" * (-len(v) % 4)))' > "$ks"
+          unset PIKADM_KS_B64
           [ -s "$ks" ] || { echo "::error::empty keystore after decoding ANDROID_SIGNING_KEY"; exit 1; }
-          apk="./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk"
-          # Gradle already aligned the APK (16 KB pages for the .so files); apksigner keeps that.
-          "${bt}apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias "$PIKADM_KS_ALIAS" \
-            --ks-pass env:PIKADM_KS_PASS --key-pass env:PIKADM_KEY_PASS --out "$apk.signed" "$apk"
-          "${bt}apksigner" verify "$apk.signed"
-          mv -f "$apk.signed" "$apk"
-          rm -f "$apk.signed.idsig" "$apk.idsig"
+          shopt -s nullglob
+          apks=(apk/*.apk)
+          [ "${#apks[@]}" -gt 0 ] || { echo "::error::no APK to sign"; exit 1; }
+          for apk in "${apks[@]}"; do
+            # Gradle already aligned the APK (16 KB pages for the .so files); apksigner keeps that.
+            "${bt}apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias "$PIKADM_KS_ALIAS" \
+              --ks-pass env:PIKADM_KS_PASS --key-pass env:PIKADM_KEY_PASS --out "$apk.signed" "$apk"
+            "${bt}apksigner" verify "$apk.signed"
+            mv -f "$apk.signed" "$apk"
+            echo "signed $(basename "$apk")"
+          done
+          rm -f apk/*.idsig
 
-      # PIKADM: print what Android sees (package, label, targetSdk) and who signed it; Android 17 warns below
-      # targetSdk 34, and a release build must be signed by CN=PIKADM, not CN=Android Debug.
-      - name: Show APK badging and signer
-        continue-on-error: true
+      - name: Upload signed APKs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-apk
+          path: apk/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  # PIKADM: no secret of the signing job here. Checks that every APK is signed by the PIKADM release key and
+  # nothing else, then sends the APKs to the portal (token from the job's AES archive, as in the build jobs).
+  publish-android:
+    name: publish APKs to the portal
+    needs: [sign-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Download signed APKs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-apk
+          path: apk
+
+      # Android 17 warns below targetSdk 34; a release build must be signed by CN=PIKADM only.
+      - name: Check signer and badging
         shell: bash
         run: |
-          bt=$(ls -d /usr/local/lib/android/sdk/build-tools/*/ | sort -V | tail -n 1)
-          apk=./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk
-          "${bt}aapt" dump badging "$apk" | grep -E "^(package|sdkVersion|targetSdkVersion|application-label|native-code):" || true
-          "${bt}apksigner" verify --print-certs "$apk" 2>&1 | grep -E "certificate (DN|SHA-256)" || true
-          "${bt}zipalign" -c -P 16 -v 4 "$apk" | tail -n 1 || true
+          set -euo pipefail
+          bt=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
+          shopt -s nullglob
+          apks=(apk/*.apk)
+          [ "${#apks[@]}" -gt 0 ] || { echo "::error::no signed APK"; exit 1; }
+          for apk in "${apks[@]}"; do
+            echo "== $(basename "$apk")"
+            "${bt}aapt" dump badging "$apk" | grep -E "^(package|sdkVersion|targetSdkVersion|application-label|native-code):" || true
+            certs=$("${bt}apksigner" verify --print-certs "$apk")
+            echo "$certs" | grep -E "certificate (DN|SHA-256)"
+            # "Signer #1 certificate SHA-256 digest: ..." or, newer apksigner, "V3.0 Signer: certificate SHA-256 digest: ..."
+            digests=$(echo "$certs" | sed -n 's/^.*[Ss]igner.* certificate SHA-256 digest: *//p' | tr -d '\r' | sort -u)
+            [ -n "$digests" ] || { echo "::error::no signer digest in apksigner output"; exit 1; }
+            if [ "$digests" != "$PIKADM_APK_CERT_SHA256" ]; then
+              echo "::error::$(basename "$apk") is not signed by the PIKADM release key only (got: $digests)"
+              exit 1
+            fi
+            "${bt}zipalign" -c -P 16 -v 4 "$apk" | tail -n 1 || true
+          done
 
-      - name: send file to rdgen server
-        if: ${{ env.rdgen == 'true' }}
-        shell: bash
+      - name: install python deps
         run: |
-          curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk" -F "uuid=${{ env.uuid }}" ${{ fromJson(inputs.zip_url).url }}/save_custom_client
+          pip install requests pyzipper
 
-      - name: send file to api server
-        if: ${{ env.rdgen == 'false' }}
-        shell: bash
+      - name: Download, Decrypt, and Mask
+        shell: python
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
-          curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk" ${{ env.apiServer }}/api/save_custom_client
+          import requests
+          import pyzipper
+          import io
+          import os
+          import json
 
-      - name: Report Status
-        uses: fjogeleit/http-request-action@v1
-        continue-on-error: true
-        with:
-          url: ${{ env.STATUS_URL }}
-          method: 'POST'
-          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "Success"}'
+          r = requests.get('${{ fromJson(inputs.zip_url).url }}/get_zip?filename=${{ fromJson(inputs.zip_url).file }}')
+          r.raise_for_status()
 
-      - name: failed
-        if: failure()
-        uses: fjogeleit/http-request-action@v1
-        with:
-          url: ${{ env.STATUS_URL }}
-          method: 'POST'
-          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "Generation failed, try again"}'
+          try:
+              with pyzipper.AESZipFile(io.BytesIO(r.content)) as zf:
+                  zf.setpassword(os.environ['ZIP_PASSWORD'].encode())
+                  with zf.open('secrets.json') as f:
+                      secrets = json.load(f)
+          except Exception as e:
+              print(f"Error: Could not decrypt ZIP. Check if password matches. {e}")
+              exit(1)
 
-      - name: failed
-        if: cancelled()
-        uses: fjogeleit/http-request-action@v1
-        with:
-          url: ${{ env.STATUS_URL }}
-          method: 'POST'
-          customHeaders: '{"Content-Type": "application/json", "Authorization": "Bearer ${{ env.token }}"}'
-          data: '{"uuid": "${{ env.uuid }}", "status": "Generation cancelled, try again"}'
+          with open(os.environ['GITHUB_ENV'], 'a') as env_file:
+              for key, value in secrets.items():
+                  print(f"::add-mask::{value}")
+                  env_file.write(f"{key}={value}\n")
+
+          print("Secrets loaded into environment.")
+
+      - name: Send APKs to the portal
+        shell: bash
+        env:
+          CALLBACK_BASE: ${{ fromJson(inputs.zip_url).url }}
+        run: |
+          set -euo pipefail
+          if [ "${rdgen:-}" = "true" ]; then status_url="$CALLBACK_BASE/updategh"; else status_url="${apiServer:-}/api/updategh"; fi
+          curl -sS -o /dev/null -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${token}" \
+            -d "{\"uuid\": \"${uuid}\", \"status\": \"90% complete\"}" "$status_url" || true
+          for apk in apk/*.apk; do
+            if [ "${rdgen:-}" = "true" ]; then
+              curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${token}" \
+                -F "file=@${apk}" -F "uuid=${uuid}" "$CALLBACK_BASE/save_custom_client"
+            else
+              curl -i --fail-with-body -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${token}" \
+                -F "file=@${apk}" "${apiServer:-}/api/save_custom_client"
+            fi
+            echo
+          done
+          curl -sS -o /dev/null -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${token}" \
+            -d "{\"uuid\": \"${uuid}\", \"status\": \"Success\"}" "$status_url"
